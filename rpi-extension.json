@@ -1,0 +1,8 @@
+{
+  "name": "jianjie-rpi-models-sync",
+  "description": "执行 /models_sync 遍历 models.json 中全部 provider，用其 baseUrl 与 apiKey 拉取远端模型清单，并以远端为准全量对齐写回（含删除远端已下线的模型），随后热加载模型目录。",
+  "descriptionEn": "Run /models_sync to probe every provider in models.json through its /models endpoint and rewrite the local model list to match the remote catalog exactly, then hot-reload the model catalog.",
+  "version": "0.1.0",
+  "type": "extension",
+  "license": "MIT"
+}

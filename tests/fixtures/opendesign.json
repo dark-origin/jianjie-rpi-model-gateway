@@ -1,0 +1,105 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "claude-fable-5",
+      "object": "model",
+      "created": 1781081344,
+      "owned_by": "vela",
+      "architecture": {
+        "input_modalities": [
+          "text",
+          "image",
+          "file"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      },
+      "metadata": {
+        "cost": "very_high",
+        "capability": "best_quality",
+        "context_limit": 1000000,
+        "context_budget": 232000,
+        "output_budget": 32000
+      },
+      "default": false,
+      "enabled": true
+    },
+    {
+      "id": "claude-fable-5.1",
+      "object": "model",
+      "created": 1788340405,
+      "owned_by": "vela",
+      "architecture": {
+        "input_modalities": [
+          "text",
+          "image",
+          "file"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      },
+      "metadata": {
+        "cost": "very_high",
+        "capability": "best_quality",
+        "context_limit": 1000000,
+        "context_budget": 328000,
+        "output_budget": 128000
+      },
+      "default": false,
+      "enabled": true
+    },
+    {
+      "id": "claude-fable-5.2",
+      "object": "model",
+      "created": 1794293334,
+      "owned_by": "vela",
+      "architecture": {
+        "input_modalities": [
+          "text",
+          "image",
+          "file"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      },
+      "metadata": {
+        "cost": "very_high",
+        "capability": "best_quality",
+        "context_limit": 1000000,
+        "context_budget": 232000,
+        "output_budget": 32000
+      },
+      "default": false,
+      "enabled": true
+    },
+    {
+      "id": "claude-haiku-5.5",
+      "object": "model",
+      "created": 1791441624,
+      "owned_by": "vela",
+      "architecture": {
+        "input_modalities": [
+          "text",
+          "image",
+          "file"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      },
+      "metadata": {
+        "cost": "low",
+        "capability": "standard",
+        "context_limit": 1000000,
+        "context_budget": 228000,
+        "output_budget": 128000
+      },
+      "default": false,
+      "enabled": true
+    }
+  ]
+}
