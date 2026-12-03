@@ -288,10 +288,10 @@ fn the_report_table_matches_the_merge_outcome() {
     let markdown = report.to_markdown();
 
     let zai_stats = MergeStats {
-        // zai 的响应只有 id：本地已有 glm-4.5（无字段变化，不计 updated），
+        // zai 的响应只有 id：本地 glm-4.5 的残缺 cost 被补齐成四个键（计 1 次更新），
         // 其余 3 条是新增。
         added: 3,
-        updated: 0,
+        updated: 1,
         removed: 0,
         total: 4,
     };

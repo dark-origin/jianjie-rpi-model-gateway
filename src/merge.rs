@@ -120,31 +120,68 @@ fn apply_remote_fields(object: &mut Map<String, Value>, model: &ModelMeta) {
             ),
         );
     }
+    // 即使远端不给价格也要调用：本地 `cost` 可能本身残缺（缺 `cacheWrite` 等），
+    // 宿主的强类型反序列化会因此让整份 models.json 不可读，必须顺手补齐。
     if let Some(cost) = &model.cost {
         merge_cost(object, cost);
+    } else {
+        repair_cost(object);
     }
 }
 
-/// 合并价格：逐项覆盖，本地已有但远端未给的子字段保留。
+/// 修复本地已有的 `cost` 对象：四个必需键缺哪个补 `0.0`。
+///
+/// 不动没有 `cost` 的模型（不凭空造价格），也不覆盖任何已有值。
+fn repair_cost(object: &mut Map<String, Value>) {
+    let Some(existing) = object.get("cost").and_then(Value::as_object) else {
+        return;
+    };
+    let missing: Vec<&str> = ["input", "output", "cacheRead", "cacheWrite"]
+        .into_iter()
+        .filter(|key| !existing.contains_key(*key))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    merge_cost(object, &ModelCostMeta::default());
+}
+
+/// 合并价格。
+///
+/// **`models.json` 的 `cost` 要么不写，要么四个键全写**：宿主用强类型
+/// `rpi_ai::ModelCostRates` 反序列化，它没有给四个字段任何 `#[serde(default)]`，
+/// 所以 `{"input":0.1,"output":0.5}` 这种缺键对象会让整份 `models.json`
+/// 读取失败（`missing field 'cacheWrite'`）。因此缺失的分项一律以 `0.0` 补齐，
+/// 并固定键序 `input` → `output` → `cacheRead` → `cacheWrite`，与宿主文档一致。
 fn merge_cost(object: &mut Map<String, Value>, cost: &ModelCostMeta) {
-    let mut existing = object
-        .get("cost")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    for (key, value) in [
+    let existing = object.get("cost").and_then(Value::as_object);
+    // 远端一个价格都没给，且本地也从来没有 cost —— 不凭空造出一个 {"input":0,...}。
+    if cost.is_empty() && existing.is_none() {
+        return;
+    }
+    let existing_value = |key: &str| {
+        existing
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_f64)
+    };
+    let mut merged = Map::new();
+    for (key, remote) in [
         ("input", cost.input),
         ("output", cost.output),
         ("cacheRead", cost.cache_read),
         ("cacheWrite", cost.cache_write),
     ] {
-        if let Some(value) = value {
-            existing.insert(key.to_string(), number_value(value));
+        // 远端有值就覆盖，否则沿用本地；两者都没有时补 0.0。
+        let value = remote.or_else(|| existing_value(key)).unwrap_or(0.0);
+        merged.insert(key.to_string(), number_value(value));
+    }
+    // 保留本地 cost 里的非标准子键（如未来的 tiers），不因本次同步丢掉。
+    if let Some(existing) = existing {
+        for (key, value) in existing {
+            merged.entry(key.clone()).or_insert_with(|| value.clone());
         }
     }
-    if !existing.is_empty() {
-        object.insert("cost".to_string(), Value::Object(existing));
-    }
+    object.insert("cost".to_string(), Value::Object(merged));
 }
 
 /// 价格写成 JSON 数字。
@@ -228,12 +265,17 @@ mod tests {
             "headers": {"x-model": "1"}
         }]);
         let (merged, stats) = align_models(Some(&local), &[remote("m")]);
-        // 远端只有 id，没有任何字段变化 → 不计为更新。
-        assert_eq!(stats.updated, 0);
+        // 远端只有 id；唯一的改动是把本地残缺的 cost 补齐成四个键，
+        // 这不是远端数据变化，但确实修复了宿主的可读性。
+        assert_eq!(stats.updated, 1);
         assert_eq!(merged[0]["contextWindow"], 123456);
         assert_eq!(merged[0]["maxTokens"], 4096);
         assert_eq!(merged[0]["reasoning"], true);
         assert_eq!(merged[0]["cost"]["input"], 1.0);
+        assert_eq!(merged[0]["cost"]["output"], 2.0);
+        // 补齐的键以 0.0 落盘，保证宿主强类型反序列化不再失败。
+        assert_eq!(merged[0]["cost"]["cacheRead"], 0.0);
+        assert_eq!(merged[0]["cost"]["cacheWrite"], 0.0);
         assert_eq!(merged[0]["compat"]["foo"], true);
         assert_eq!(merged[0]["thinkingLevelMap"]["low"], "minimal");
         assert_eq!(merged[0]["headers"]["x-model"], "1");
@@ -241,7 +283,7 @@ mod tests {
 
     #[test]
     fn partial_cost_updates_keep_untouched_subfields() {
-        let local = json!([{"id": "m", "cost": {"input": 1.0, "cacheWrite": 9.0}}]);
+        let local = json!([{"id": "m", "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.5, "cacheWrite": 9.0}}]);
         let mut model = remote("m");
         model.cost = Some(ModelCostMeta {
             input: Some(3.0),
@@ -252,7 +294,66 @@ mod tests {
         let (merged, _) = align_models(Some(&local), &[model]);
         assert_eq!(merged[0]["cost"]["input"], 3.0);
         assert_eq!(merged[0]["cost"]["output"], 4.0);
+        // 远端未给的分项沿用本地值。
+        assert_eq!(merged[0]["cost"]["cacheRead"], 0.5);
         assert_eq!(merged[0]["cost"]["cacheWrite"], 9.0);
+    }
+
+    #[test]
+    fn cost_always_carries_all_four_keys_required_by_the_host_schema() {
+        // 宿主用 `ModelCostRates` 强类型反序列化，四个字段都无 serde(default)：
+        // 缺任何一个都会导致整份 models.json 读取失败。
+        let mut model = remote("m");
+        model.cost = Some(ModelCostMeta {
+            input: Some(0.15),
+            output: None,
+            cache_read: Some(0.003),
+            cache_write: None,
+        });
+        let (merged, _) = align_models(None, &[model]);
+        let cost = merged[0]["cost"].as_object().expect("cost object");
+        for key in ["input", "output", "cacheRead", "cacheWrite"] {
+            assert!(cost.contains_key(key), "cost missing {key}: {cost:?}");
+            assert!(cost[key].is_number(), "{key} must be a number: {cost:?}");
+        }
+        assert_eq!(cost["input"], 0.15);
+        assert_eq!(cost["output"], 0.0);
+        assert_eq!(cost["cacheRead"], 0.003);
+        assert_eq!(cost["cacheWrite"], 0.0);
+    }
+
+    #[test]
+    fn a_local_cost_missing_keys_is_repaired_even_when_the_remote_has_no_cost() {
+        // 复现线上报错：本地已有残缺 cost，远端（zai 这类只返回 id 的网关）没有价格。
+        let local = json!([{"id": "m", "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0}}]);
+        let (merged, stats) = align_models(Some(&local), &[remote("m")]);
+        assert_eq!(stats.updated, 1, "补齐 serialization 必需字段应算一次更新");
+        assert_eq!(merged[0]["cost"]["cacheWrite"], 0.0);
+    }
+
+    #[test]
+    fn no_cost_is_invented_for_models_that_never_had_one() {
+        let (merged, _) = align_models(None, &[remote("m")]);
+        assert!(
+            merged[0].get("cost").is_none(),
+            "不能凭空造 cost: {}",
+            merged[0]
+        );
+    }
+
+    #[test]
+    fn unknown_cost_subkeys_survive_alongside_the_four_required_rates() {
+        let local = json!([{"id": "m", "cost": {"input": 1.0, "tiers": []}}]);
+        let mut model = remote("m");
+        model.cost = Some(ModelCostMeta {
+            input: Some(2.0),
+            output: Some(3.0),
+            cache_read: None,
+            cache_write: None,
+        });
+        let (merged, _) = align_models(Some(&local), &[model]);
+        assert_eq!(merged[0]["cost"]["input"], 2.0);
+        assert!(merged[0]["cost"].get("tiers").is_some());
     }
 
     #[test]
