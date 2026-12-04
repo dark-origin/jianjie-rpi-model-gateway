@@ -10,17 +10,9 @@
 //! - 探测失败的 provider 保持原样，绝不因网络故障删除模型。
 #![forbid(unsafe_code)]
 
-pub mod command;
-pub mod config;
-pub mod merge;
-pub mod parse;
-pub mod probe;
-pub mod proxy_config;
-pub mod proxy_provider;
-pub mod report;
-pub mod secret;
-pub mod store;
-pub mod sync_config;
+pub mod proxy;
+pub mod shared;
+pub mod sync;
 pub mod utils;
 
 use rpi_plugin_sdk::{CommandHandlerFn, PluginApi, RuntimeActionId, StbStringRef};
@@ -76,7 +68,7 @@ fn report_proxy_registration() {
     let Some(api) = api_snapshot else {
         return;
     };
-    let (taken_over, notes) = proxy_provider::register_all(&api);
+    let (taken_over, notes) = proxy::takeover::register_all(&api);
     for note in &notes {
         eprintln!("rpiModelsGateway: {note}");
     }
@@ -101,7 +93,7 @@ fn models_sync_command(raw, out, _user_data) {
     // 热加载需要宿主的 runtime action；注册期无法把 &PluginApi 带进回调，因此
     // 通过一个只在本进程内有效的静态快照传递。快照为空时降级为提示重启。
     let reload = || reload_models();
-    let report = command::run_default(reload);
+    let report = sync::command::run_default(reload);
     out.write(command_payload(&report.to_markdown()));
     0
 }

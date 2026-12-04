@@ -1,7 +1,8 @@
-//! `settings.json` 的 `rpiModelsGateway` 配置：解析、目标匹配、URL 校验与脱敏。
+//! `settings.json` 的 `rpiModelsGateway.proxy` 配置：解析、目标匹配、URL 校验与脱敏。
 //!
 //! 键结构对齐 omp `models-gateway` 扩展的 `config.yml`：一个顶层键内含
-//! `proxy`（出站代理路由）与 `sync`（模型清单同步）两个子域。
+//! `proxy`（出站代理路由）与 `sync`（模型清单同步）两个子域，键名字符串统一由
+//! [`crate::shared::gateway_settings`] 持有，本模块只从这里引用。
 //!
 //! ```jsonc
 //! {
@@ -11,34 +12,19 @@
 //!       "providers": { "zai": "http://127.0.0.1:7897" },
 //!       "models": { "opencode-go/gpt-5.6-luna": "http://127.0.0.1:7897" },
 //!       "hosts": { "api.openai.com": "http://127.0.0.1:7897" }
-//!     },
-//!     "sync": { "timeoutMs": 20000, "retries": 3 }
+//!     }
 //!   }
 //! }
 //! ```
 //!
-//! 兼容旧写法：本模块也接受顶层的 `rpiModelsProxy`（只有 provider/model 两级规则），
-//! 便于已按上一版文档配置过的用户直接升级。
-//!
 //! 本模块只做纯逻辑（读文件、解析、匹配、校验），不发请求、不碰 provider 注册，
 //! 便于单测固定行为。
 
+use crate::shared::gateway_settings::{PROXY_SUBKEY, SETTINGS_KEY};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-
-/// 顶层配置键（同时承载 `proxy` 与 `sync`）。
-pub const SETTINGS_KEY: &str = "rpiModelsGateway";
-
-/// 旧版顶层键，仅含代理规则，作为兼容回退。
-pub const LEGACY_PROXY_KEY: &str = "rpiModelsProxy";
-
-/// `sync` 子域键名。
-pub const SYNC_SUBKEY: &str = "sync";
-
-/// `proxy` 子域键名。
-pub const PROXY_SUBKEY: &str = "proxy";
 
 /// 配置解析结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -88,16 +74,9 @@ pub fn gateway_section(root: &Value) -> Option<&Value> {
     root.get(SETTINGS_KEY)
 }
 
-/// 取代理规则所在的 JSON 对象。
-///
-/// 优先 `rpiModelsGateway.proxy`，其次旧版顶层 `rpiModelsProxy`。
-///
-/// 返回 `(对象, 是否来自旧版键)`，第二个值只用于报告提示文案。
-pub fn proxy_section(root: &Value) -> Option<(&Value, bool)> {
-    if let Some(proxy) = gateway_section(root).and_then(|gateway| gateway.get(PROXY_SUBKEY)) {
-        return Some((proxy, false));
-    }
-    root.get(LEGACY_PROXY_KEY).map(|legacy| (legacy, true))
+/// 取代理规则所在的 JSON 对象（`rpiModelsGateway.proxy`）。
+pub fn proxy_section(root: &Value) -> Option<&Value> {
+    gateway_section(root).and_then(|gateway| gateway.get(PROXY_SUBKEY))
 }
 
 impl ProxyConfig {
@@ -108,14 +87,9 @@ impl ProxyConfig {
     /// 一个写错的代理不应连累其他 provider。
     pub fn from_settings(root: &Value) -> (Self, Vec<ConfigError>) {
         let mut errors = Vec::new();
-        let Some((section, legacy)) = proxy_section(root) else {
+        let Some(section) = proxy_section(root) else {
             return (Self::default(), errors);
         };
-        if legacy {
-            errors.push(ConfigError::Unreadable(format!(
-                "top-level {LEGACY_PROXY_KEY} is deprecated; move it to {SETTINGS_KEY}.{PROXY_SUBKEY}"
-            )));
-        }
         let Some(section) = section.as_object() else {
             errors.push(ConfigError::Unreadable(format!(
                 "{SETTINGS_KEY}.{PROXY_SUBKEY} must be an object"
@@ -409,7 +383,7 @@ pub fn mask_proxy_url(raw: &str) -> String {
 
 /// settings.json 的路径：`<agent_dir>/settings.json`。
 pub fn settings_path() -> Result<PathBuf, ConfigError> {
-    crate::config::agent_dir()
+    crate::shared::agent_dir::agent_dir()
         .map(|dir| dir.join("settings.json"))
         .map_err(|error| ConfigError::Unreadable(error.to_string()))
 }
@@ -420,9 +394,9 @@ pub fn settings_path() -> Result<PathBuf, ConfigError> {
 /// 分别读两次会在文件被其他扩展同时改写时出现两份互不一致的快照。
 pub fn load_gateway_settings(
     root: &Value,
-) -> (ProxyConfig, crate::sync_config::SyncConfig, Vec<String>) {
+) -> (ProxyConfig, crate::sync::settings::SyncConfig, Vec<String>) {
     let (proxy, proxy_errors) = ProxyConfig::from_settings(root);
-    let (sync, sync_errors) = crate::sync_config::SyncConfig::from_settings(root);
+    let (sync, sync_errors) = crate::sync::settings::SyncConfig::from_settings(root);
     let mut errors: Vec<String> = proxy_errors.iter().map(|error| error.to_string()).collect();
     errors.extend(sync_errors);
     (proxy, sync, errors)
@@ -437,7 +411,7 @@ pub struct CachedConfig {
     mtime: Option<SystemTime>,
     path: Option<PathBuf>,
     config: ProxyConfig,
-    sync: crate::sync_config::SyncConfig,
+    sync: crate::sync::settings::SyncConfig,
     errors: Vec<String>,
 }
 
@@ -449,7 +423,7 @@ impl CachedConfig {
     }
 
     /// 读当前同步配置；与 [`Self::load`] 共用同一份缓存。
-    pub fn load_sync(&mut self) -> &crate::sync_config::SyncConfig {
+    pub fn load_sync(&mut self) -> &crate::sync::settings::SyncConfig {
         self.refresh();
         &self.sync
     }
@@ -462,7 +436,7 @@ impl CachedConfig {
                 self.mtime = None;
                 self.path = None;
                 self.config = ProxyConfig::default();
-                self.sync = crate::sync_config::SyncConfig::default();
+                self.sync = crate::sync::settings::SyncConfig::default();
                 self.errors = vec![error.to_string()];
                 return;
             }
@@ -495,20 +469,20 @@ impl CachedConfig {
 ///
 /// 文件不存在等价于「未配置」，不报错；解析失败也只记录错误并返回空配置，
 /// 因为 settings.json 由宿主与多个扩展共享，本扩展无权让它整体不可用。
-fn load_from(path: &Path) -> (ProxyConfig, crate::sync_config::SyncConfig, Vec<String>) {
+fn load_from(path: &Path) -> (ProxyConfig, crate::sync::settings::SyncConfig, Vec<String>) {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return (
                 ProxyConfig::default(),
-                crate::sync_config::SyncConfig::default(),
+                crate::sync::settings::SyncConfig::default(),
                 Vec::new(),
             )
         }
         Err(error) => {
             return (
                 ProxyConfig::default(),
-                crate::sync_config::SyncConfig::default(),
+                crate::sync::settings::SyncConfig::default(),
                 vec![ConfigError::Unreadable(error.to_string()).to_string()],
             )
         }
@@ -518,7 +492,7 @@ fn load_from(path: &Path) -> (ProxyConfig, crate::sync_config::SyncConfig, Vec<S
         Err(error) => {
             return (
                 ProxyConfig::default(),
-                crate::sync_config::SyncConfig::default(),
+                crate::sync::settings::SyncConfig::default(),
                 vec![ConfigError::Unreadable(error.to_string()).to_string()],
             )
         }
@@ -727,28 +701,14 @@ mod tests {
     }
 
     #[test]
-    fn the_legacy_top_level_key_still_works_with_a_deprecation_notice() {
+    fn the_legacy_top_level_key_is_ignored() {
+        // 兼容分支已删除：旧键不再被读取，等同于未配置。
         let (config, errors) = parse(json!({
-            LEGACY_PROXY_KEY: {"providers": {"zai": "http://127.0.0.1:7897"}}
+            "rpiModelsProxy": {"providers": {"zai": "http://127.0.0.1:7897"}}
         }));
-        assert_eq!(
-            config.providers.get("zai").map(String::as_str),
-            Some("http://127.0.0.1:7897")
-        );
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("deprecated"), "{errors:?}");
-    }
-
-    #[test]
-    fn the_new_key_wins_over_the_legacy_one() {
-        let (config, _) = parse(json!({
-            SETTINGS_KEY: { PROXY_SUBKEY: {"providers": {"zai": "http://new:1"}} },
-            LEGACY_PROXY_KEY: {"providers": {"zai": "http://old:1"}}
-        }));
-        assert_eq!(
-            config.providers.get("zai").map(String::as_str),
-            Some("http://new:1")
-        );
+        assert_eq!(config.providers.get("zai"), None);
+        assert!(!config.is_active());
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

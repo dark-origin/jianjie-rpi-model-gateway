@@ -4,7 +4,7 @@
 //! 这里只验证「配置读进来之后会怎么判定」，不依赖网络与宿主。
 //! 语义对齐 omp：**未命中任何规则的请求直连**，而不是报错。
 
-use jianjie_rpi_models_sync::proxy_config::{mask_proxy_url, split_target, ProxyConfig};
+use jianjie_rpi_models_sync::proxy::settings::{mask_proxy_url, split_target, ProxyConfig};
 use serde_json::json;
 
 fn parse(value: serde_json::Value) -> (ProxyConfig, Vec<String>) {

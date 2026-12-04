@@ -3,14 +3,33 @@
 //! 网络路径由 `src/probe.rs` 与 `src/parse.rs` 的单元测试固定；这里验证的是用户
 //! 可观察的结果：`models.json` 被改成什么样、报告里写了什么。
 
-use jianjie_rpi_models_sync::command::{apply_results, collect_targets, ProviderTarget};
-use jianjie_rpi_models_sync::merge::MergeStats;
-use jianjie_rpi_models_sync::report::SyncReport;
-use jianjie_rpi_models_sync::store::ModelsDoc;
+use jianjie_rpi_models_sync::shared::models_doc::ModelsDoc;
+use jianjie_rpi_models_sync::sync::command::{
+    apply_results_with, collect_targets_with, ProviderTarget,
+};
+use jianjie_rpi_models_sync::sync::merge::MergeStats;
+use jianjie_rpi_models_sync::sync::parse::ModelMeta;
+use jianjie_rpi_models_sync::sync::report::{ProviderOutcome, SyncReport};
+use jianjie_rpi_models_sync::sync::settings::SyncConfig;
 use jianjie_rpi_models_sync::utils::test_support::TempDir;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
+
+/// 测试内薄包装：端到端用例固定「默认配置下的行为」。
+fn collect_targets(doc: &ModelsDoc) -> (Vec<ProviderTarget>, Vec<ProviderOutcome>) {
+    let (targets, failures, _excluded) = collect_targets_with(doc, &SyncConfig::default());
+    (targets, failures)
+}
+
+/// 测试内薄包装：同上。
+fn apply_results(
+    doc: &mut ModelsDoc,
+    targets: &[ProviderTarget],
+    results: Vec<Result<Vec<ModelMeta>, String>>,
+) -> (Vec<ProviderOutcome>, bool) {
+    apply_results_with(doc, targets, results, &SyncConfig::default())
+}
 
 /// 读取并解析写回后的文件。
 fn read_json(path: &Path) -> Value {
@@ -49,7 +68,7 @@ fn target(id: &str) -> ProviderTarget {
 }
 
 /// 用真实 fixture 的响应体构造远端清单。
-fn remote_from_fixture(name: &str) -> Vec<jianjie_rpi_models_sync::parse::ModelMeta> {
+fn remote_from_fixture(name: &str) -> Vec<jianjie_rpi_models_sync::sync::parse::ModelMeta> {
     let body = match name {
         "zai" => include_str!("fixtures/zai.json"),
         "opencode-go" => include_str!("fixtures/opencode-go.json"),
@@ -57,7 +76,7 @@ fn remote_from_fixture(name: &str) -> Vec<jianjie_rpi_models_sync::parse::ModelM
         "opendesign" => include_str!("fixtures/opendesign.json"),
         other => panic!("unknown fixture: {other}"),
     };
-    jianjie_rpi_models_sync::parse::parse_models(body).expect("fixture parses")
+    jianjie_rpi_models_sync::sync::parse::parse_models(body).expect("fixture parses")
 }
 
 const LOCAL_DOC: &str = r#"{
