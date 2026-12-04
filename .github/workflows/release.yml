@@ -82,16 +82,15 @@ jobs:
           archive="${package}-${version}-${TARGET}"
           mkdir -p dist
           cd target/release
-          echo "--- target/release contents ---"
-          ls -la
-          echo "--- end ---"
-          # 按平台选库文件后缀：Windows .dll、macOS .dylib、Linux .so。
+          # 按平台选库文件：Unix 产物带 lib 前缀（libxxx.so/.dylib），Windows 不带。
           case "$RUNNER_OS" in
             Windows) lib="jianjie_rpi_models_sync.dll" ;;
-            macOS)   lib="jianjie_rpi_models_sync.dylib" ;;
-            *)       lib="jianjie_rpi_models_sync.so" ;;
+            macOS)   lib="libjianjie_rpi_models_sync.dylib" ;;
+            *)       lib="libjianjie_rpi_models_sync.so" ;;
           esac
           test -f "$lib"
+          # 归档内统一放无前缀的扩展名文件（官方规范：library.path 填真实文件名，
+          # 但安装器只要求路径与归档一致；这里保持平台原生名以免混淆）。
           case "$FORMAT" in
             zip)    powershell.exe -NoProfile -Command "Compress-Archive -Path '$lib' -DestinationPath '..\\..\\dist\\${archive}.zip' -Force" ;;
             tar.gz) tar -czf "../../dist/${archive}.tar.gz" "$lib" ;;
@@ -102,8 +101,8 @@ jobs:
           cd target/release
           case "$RUNNER_OS" in
             Windows) sha256sum jianjie_rpi_models_sync.dll ;;
-            macOS)   sha256sum jianjie_rpi_models_sync.dylib ;;
-            *)       sha256sum jianjie_rpi_models_sync.so ;;
+            macOS)   sha256sum libjianjie_rpi_models_sync.dylib ;;
+            *)       sha256sum libjianjie_rpi_models_sync.so ;;
           esac
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4
