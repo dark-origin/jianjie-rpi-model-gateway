@@ -1,0 +1,212 @@
+name: Release
+
+# 推送 `jianjie-rpi-models-sync-v<version>` 形式的 tag 时自动发布。
+# 也可以在 Actions 页手动触发（用于重试）。
+on:
+  push:
+    tags:
+      - "jianjie-rpi-models-sync-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to (re)build, e.g. jianjie-rpi-models-sync-v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            format: zip
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            format: tar.gz
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            format: tar.gz
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            format: tar.gz
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            format: tar.gz
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      # 编译警告即失败，与 checks 工作流的零容忍一致。
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      # 官方规范：从同一个版本 tag 的 commit 构建所有目标。
+      # reqwest 使用 rustls-tls，无需 OpenSSL；Linux 仍装 pkg-config 以防系统探测。
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config
+      - name: Build release library
+        run: cargo build --release --locked
+      - name: Package archive (one cdylib at archive root)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          FORMAT: ${{ matrix.format }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#jianjie-rpi-models-sync-v}"
+          case "$GITHUB_REF_NAME" in
+            jianjie-rpi-models-sync-v*) ;;
+            *) version="${{ inputs.tag }}"; version="${version#jianjie-rpi-models-sync-v}" ;;
+          esac
+          package="jianjie-rpi-models-sync"
+          archive="${package}-${version}-${TARGET}"
+          cd target/release
+          case "$FORMAT" in
+            zip)
+              zip -q "../../dist/${archive}.zip" "jianjie_rpi_models_sync.dll"
+              ;;
+            tar.gz)
+              tar -czf "../../dist/${archive}.tar.gz" "jianjie_rpi_models_sync.so"
+              ;;
+          esac
+      - name: Record library hash
+        shell: bash
+        run: |
+          cd target/release
+          if [ -f jianjie_rpi_models_sync.dll ]; then
+            sha256sum jianjie_rpi_models_sync.dll
+          else
+            sha256sum jianjie_rpi_models_sync.so
+          fi
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  # 单独的 macOS 编译目标已并入上面的矩阵；此任务只做清单与上传。
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist/
+          merge-multiple: true
+      - name: Compute hashes and write discovery manifest
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#jianjie-rpi-models-sync-v}"
+          package="jianjie-rpi-models-sync"
+          commit="$(git rev-parse HEAD)"
+          sdk_version="$(cargo metadata --locked --format-version 1 --no-deps \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["dependencies"][0])' \
+            || true)"
+          # 从 Cargo.lock 取 rpi-plugin-sdk 与 rpi-ai 的精确版本与 SDK ABI。
+          sdk_version="$(python3 - <<'PY'
+          import re, pathlib
+          lock = pathlib.Path("Cargo.lock").read_text()
+          def ver(name):
+              match = re.search(r'name = "%s"\nversion = "([^"]+)"' % name, lock)
+              return match.group(1) if match else "unknown"
+          print(ver("rpi-plugin-sdk"))
+          PY
+          )"
+          plugin_abi="4"
+          manifest="rpi-extension.json"
+          {
+            echo '{'
+            echo '  "schema_version": 1,'
+            echo "  \"name\": \"$package\","
+            echo "  \"version\": \"$version\","
+            echo "  \"repository\": \"https://github.com/$REPOSITORY\","
+            echo "  \"tag\": \"$TAG\","
+            echo "  \"source_commit\": \"$commit\","
+            echo "  \"sdk\": {\"version\": \"$sdk_version\", \"plugin_abi\": $plugin_abi},"
+            echo '  "targets": {'
+          } > "$manifest"
+          first=1
+          for archive in dist/${package}-${version}-*; do
+            name="$(basename "$archive")"
+            target="${name#${package}-${version}-}"
+            target="${target%.*}"
+            size="$(stat -c%s "$archive")"
+            sha="$(sha256sum "$archive" | cut -d" " -f1)"
+            case "$archive" in
+              *.zip)
+                format="zip"
+                lib="jianjie_rpi_models_sync.dll"
+                lib_tmp="$(mktemp -d)"
+                unzip -q -o "$archive" "$lib" -d "$lib_tmp"
+                lib_sha="$(sha256sum "$lib_tmp/$lib" | cut -d" " -f1)"
+                rm -rf "$lib_tmp"
+                ;;
+              *.tar.gz)
+                format="tar.gz"
+                lib="jianjie_rpi_models_sync.so"
+                lib_tmp="$(mktemp -d)"
+                tar -xzf "$archive" -C "$lib_tmp" "$lib"
+                lib_sha="$(sha256sum "$lib_tmp/$lib" | cut -d" " -f1)"
+                rm -rf "$lib_tmp"
+                ;;
+            esac
+            comma=","; if [ "$first" = "1" ]; then first=0; comma=""; fi
+            printf '%s    "%s": {\n' "$comma" "$target" >> "$manifest"
+            printf '      "url": "https://github.com/%s/releases/download/%s/%s",\n' \
+              "$REPOSITORY" "$TAG" "$name" >> "$manifest"
+            printf '      "format": "%s",\n' "$format" >> "$manifest"
+            printf '      "size": %s,\n' "$size" >> "$manifest"
+            printf '      "sha256": "%s",\n' "$sha" >> "$manifest"
+            printf '      "library": {"path": "%s", "sha256": "%s"}\n' "$lib" "$lib_sha" >> "$manifest"
+            printf '    }' >> "$manifest"
+          done
+          printf '\n  }\n}\n' >> "$manifest"
+          python3 -c 'import json,pathlib; json.loads(pathlib.Path("rpi-extension.json").read_text())'
+          cat "$manifest"
+      - name: Publish release with archives and manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          # 清单必须最后上传（安装器在归档就绪后才读清单）。
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes "Prebuilt release for $TAG." || true
+          gh release upload "$TAG" dist/* || gh release upload --clobber "$TAG" dist/*
+          gh release upload "$TAG" --clobber rpi-extension.json
