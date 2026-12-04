@@ -82,6 +82,9 @@ jobs:
           archive="${package}-${version}-${TARGET}"
           mkdir -p dist
           cd target/release
+          echo "--- target/release contents ---"
+          ls -la
+          echo "--- end ---"
           # 按平台选库文件后缀：Windows .dll、macOS .dylib、Linux .so。
           case "$RUNNER_OS" in
             Windows) lib="jianjie_rpi_models_sync.dll" ;;
