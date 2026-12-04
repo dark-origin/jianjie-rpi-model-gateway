@@ -169,8 +169,10 @@ jobs:
           first=1
           for archive in dist/${package}-${version}-*; do
             name="$(basename "$archive")"
+            # 归档名后缀可能是 .zip / .tar.gz；先剥掉已知后缀再得到三元组。
             target="${name#${package}-${version}-}"
-            target="${target%.*}"
+            target="${target%.zip}"
+            target="${target%.tar.gz}"
             size="$(stat -c%s "$archive")"
             sha="$(sha256sum "$archive" | cut -d" " -f1)"
             case "$archive" in
