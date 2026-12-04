@@ -29,7 +29,21 @@ pub struct MergeStats {
 ///
 /// `local_models` 是 `models.json` 中该 provider 的 `models` 值（缺失或非数组
 /// 时按空数组处理）。返回值中的数组顺序与远端一致，方便人工比对。
+///
+/// `prune = false` 时不删除远端不再返回的本地模型（对齐
+/// `rpiModelsGateway.sync.prune`）；`default_context_window` 用于在远端与
+/// 本地都没有 `contextWindow` 时兜底（`0` 表示不兜底）。
 pub fn align_models(local_models: Option<&Value>, remote: &[ModelMeta]) -> (Value, MergeStats) {
+    align_models_with(local_models, remote, true, 0)
+}
+
+/// 带同步选项的 [`align_models`]。
+pub fn align_models_with(
+    local_models: Option<&Value>,
+    remote: &[ModelMeta],
+    prune: bool,
+    default_context_window: u64,
+) -> (Value, MergeStats) {
     let mut stats = MergeStats::default();
     // 保留本地条目及其顺序无关（结果顺序取远端），这里只需要按 id 查旧值。
     let mut local_by_id: Vec<(String, Map<String, Value>)> = Vec::new();
@@ -64,23 +78,44 @@ pub fn align_models(local_models: Option<&Value>, remote: &[ModelMeta]) -> (Valu
             }
             None => {
                 stats.added += 1;
-                merged.push(Value::Object(build_entry(model)));
+                merged.push(Value::Object(build_entry(model, default_context_window)));
             }
         }
     }
 
-    // 合并结束后仍留在 local_by_id 里的条目 = 远端已不提供 → 删除。
-    stats.removed = local_by_id.len();
+    // 合并结束后仍留在 local_by_id 里的条目 = 远端已不提供。
+    // prune=false 时保留这些本地独有模型（追加到远端列表之后）。
+    let mut kept_local = local_by_id;
+    if prune {
+        stats.removed = kept_local.len();
+    } else {
+        for (_, object) in kept_local.drain(..) {
+            merged.push(Value::Object(object));
+        }
+    }
     stats.total = merged.len();
     (Value::Array(merged), stats)
 }
 
 /// 远端条目落成本地条目：`id` 在前，其余字段按固定顺序，未知字段不写。
-fn build_entry(model: &ModelMeta) -> Map<String, Value> {
+fn build_entry(model: &ModelMeta, default_context_window: u64) -> Map<String, Value> {
     let mut object = Map::new();
     object.insert("id".to_string(), Value::String(model.id.clone()));
     apply_remote_fields(&mut object, model);
+    apply_context_fallback(&mut object, default_context_window);
     object
+}
+
+/// 远端与本地都没有 `contextWindow` 时的兑底值。
+///
+/// 仅在新增/更新条目缺少该字段时写入；`0` 表示禁用兑底。
+fn apply_context_fallback(object: &mut Map<String, Value>, default_context_window: u64) {
+    if default_context_window > 0 && !object.contains_key("contextWindow") {
+        object.insert(
+            "contextWindow".to_string(),
+            Value::from(default_context_window),
+        );
+    }
 }
 
 /// 在本地既有条目上「有则覆盖」，返回是否真的发生变化。

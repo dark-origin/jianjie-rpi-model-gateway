@@ -8,18 +8,36 @@
 //! 注入固定的远端结果，不需要网络，也不需要宿主。
 
 use crate::config;
-use crate::merge::align_models;
+use crate::merge::align_models_with;
 use crate::parse::{self, ModelMeta};
 use crate::probe;
 use crate::report::{ProviderOutcome, SyncReport};
 use crate::secret;
 use crate::store::ModelsDoc;
+use crate::sync_config::SyncConfig;
 use serde_json::{Map, Value};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// 一次同步可用的总时间预算（秒）。
+///
+/// 这是**下限保护**：实际预算取它与 `2 × sync.timeoutMs` 中的较大者，
+/// 保证把 `timeoutMs` 调大后总预算不会反过来把请求提前到截断。
 const TOTAL_BUDGET: Duration = Duration::from_secs(20);
+
+/// 根据单请求超时推算总预算。
+///
+/// provider 是并发拉取，所以总预算约等于「单请求超时 × 重试次数 + 少量开销」。
+/// 取 2 倍并叠加重试因素，避免用户把 `timeoutMs` 调到 60s 后仍被 20s 截断。
+pub fn total_budget(config: &SyncConfig) -> Duration {
+    let per_attempt = config.timeout_ms.saturating_mul(config.retries as u64);
+    // 重试间隔也要算进去。
+    let delays = config
+        .retry_delay_ms
+        .saturating_mul(config.retries.saturating_sub(1) as u64);
+    let worst_case = Duration::from_millis(per_attempt.saturating_add(delays));
+    worst_case.max(TOTAL_BUDGET)
+}
 
 /// 一个待探测的 provider。
 #[derive(Debug, Clone)]
@@ -38,32 +56,41 @@ pub struct ProviderTarget {
 
 /// 收集待探测的 provider。
 ///
-/// 返回 `(可探测列表, 直接判定失败的 outcome)`：缺 `baseUrl` 或缺可用
-/// `apiKey` 的 provider 不发起请求，直接进失败列表，本地模型保持原样。
+/// 返回 `(可探测列表, 直接判定失败的 outcome)`：
+/// - `sync.excludeProviders` 中的 provider 直接跳过（不报告，因为它们不是失败）；
+/// - 缺 `baseUrl` 或缺可用 `apiKey` 的 provider 进失败列表，本地模型保持原样。
 pub fn collect_targets(doc: &ModelsDoc) -> (Vec<ProviderTarget>, Vec<ProviderOutcome>) {
+    let (targets, failures, _excluded) = collect_targets_with(doc, &SyncConfig::default());
+    (targets, failures)
+}
+
+/// 带配置的 [`collect_targets`]。
+///
+/// 返回 `(可探测列表, 失败列表, 被排除列表)`，第三个值用于在报告里说明
+/// 「哪些 provider 按配置未参与同步」。
+pub fn collect_targets_with(
+    doc: &ModelsDoc,
+    config: &SyncConfig,
+) -> (Vec<ProviderTarget>, Vec<ProviderOutcome>, Vec<String>) {
     let mut targets = Vec::new();
     let mut failures = Vec::new();
+    let mut excluded = Vec::new();
     for id in doc.provider_ids() {
+        if config.is_excluded(&id) {
+            excluded.push(id);
+            continue;
+        }
         let Some(provider) = doc.provider(id.as_str()) else {
             continue;
         };
-        let base_url = provider
-            .get("baseUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let Some(base_url) = base_url else {
+        let Some(base_url) = crate::utils::json_util::str_field(provider, "baseUrl") else {
             failures.push(ProviderOutcome {
                 provider: id,
                 result: Err("no baseUrl".to_string()),
             });
             continue;
         };
-        let raw_key = provider
-            .get("apiKey")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
+        let raw_key = crate::utils::json_util::str_field(provider, "apiKey");
         let Some(api_key) = raw_key.and_then(secret::expand_env) else {
             failures.push(ProviderOutcome {
                 provider: id,
@@ -82,7 +109,7 @@ pub fn collect_targets(doc: &ModelsDoc) -> (Vec<ProviderTarget>, Vec<ProviderOut
             headers: provider.get("headers").and_then(Value::as_object).cloned(),
         });
     }
-    (targets, failures)
+    (targets, failures, excluded)
 }
 
 /// 把远端结果应用到文档上。
@@ -95,6 +122,16 @@ pub fn apply_results(
     targets: &[ProviderTarget],
     results: Vec<Result<Vec<ModelMeta>, String>>,
 ) -> (Vec<ProviderOutcome>, bool) {
+    apply_results_with(doc, targets, results, &SyncConfig::default())
+}
+
+/// 带同步配置的 [`apply_results`]：`prune` 与 `defaultContextWindow` 生效。
+pub fn apply_results_with(
+    doc: &mut ModelsDoc,
+    targets: &[ProviderTarget],
+    results: Vec<Result<Vec<ModelMeta>, String>>,
+    config: &SyncConfig,
+) -> (Vec<ProviderOutcome>, bool) {
     let mut outcomes = Vec::with_capacity(targets.len());
     let mut any_success = false;
     for (target, result) in targets.iter().zip(results) {
@@ -105,7 +142,12 @@ pub fn apply_results(
                 result: Err("empty model list".to_string()),
             }),
             Ok(models) => {
-                let (merged, stats) = align_models(doc.provider_models(&target.id), &models);
+                let (merged, stats) = align_models_with(
+                    doc.provider_models(&target.id),
+                    &models,
+                    config.prune,
+                    config.default_context_window,
+                );
                 if doc.set_provider_models(&target.id, merged) {
                     any_success = true;
                     outcomes.push(ProviderOutcome {
@@ -132,17 +174,23 @@ pub fn apply_results(
 ///
 /// 每个 provider 一个线程；主线程按 `TOTAL_BUDGET` 收集，超时未返回的记为
 /// `timeout`。未返回的线程不会被等待，它们会因自身的 15s 请求超时自然结束。
-fn fetch_all(targets: &[ProviderTarget]) -> Vec<Result<Vec<ModelMeta>, String>> {
+fn fetch_all(
+    targets: &[ProviderTarget],
+    config: &SyncConfig,
+) -> Vec<Result<Vec<ModelMeta>, String>> {
     let (sender, receiver) = mpsc::channel::<(usize, Result<Vec<ModelMeta>, String>)>();
     for (index, target) in targets.iter().enumerate() {
         let sender = sender.clone();
         let target = target.clone();
+        let config = config.clone();
         std::thread::spawn(move || {
-            let result = probe::fetch_models(
+            let result = probe::fetch_models_with(
                 target.api.as_deref(),
                 &target.base_url,
                 &target.api_key,
                 target.headers.as_ref(),
+                config.discovery_url(&target.id),
+                &config,
             )
             .and_then(|body| {
                 parse::parse_models(&body)
@@ -157,7 +205,7 @@ fn fetch_all(targets: &[ProviderTarget]) -> Vec<Result<Vec<ModelMeta>, String>> 
 
     let mut collected: Vec<Option<Result<Vec<ModelMeta>, String>>> =
         targets.iter().map(|_| None).collect();
-    let deadline = Instant::now() + TOTAL_BUDGET;
+    let deadline = Instant::now() + total_budget(config);
     let mut remaining = targets.len();
     while remaining > 0 {
         let now = Instant::now();
@@ -205,10 +253,21 @@ pub fn run_sync(path: &std::path::Path, reload: impl FnOnce() -> Option<String>)
         }
     };
 
+    // 从 settings.json 读同步配置；读失败时回退默认值，同步仍可执行。
+    let (sync, config_errors) = crate::proxy_config::settings_path()
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|root| SyncConfig::from_settings(&root))
+        .unwrap_or_else(|| (SyncConfig::default(), Vec::new()));
+    for error in &config_errors {
+        eprintln!("[models_sync] config warning: {error}");
+    }
+
     let (targets, mut outcomes) = collect_targets(&doc);
     if !targets.is_empty() {
-        let results = fetch_all(&targets);
-        let (merged_outcomes, _) = apply_results(&mut doc, &targets, results);
+        let results = fetch_all(&targets, &sync);
+        let (merged_outcomes, _) = apply_results_with(&mut doc, &targets, results, &sync);
         outcomes.extend(merged_outcomes);
     }
     // 保持与 models.json 一致的 provider 声明顺序。
@@ -264,37 +323,8 @@ pub fn run_default(reload: impl FnOnce() -> Option<String>) -> SyncReport {
 mod tests {
     use super::*;
     use crate::merge::MergeStats;
+    use crate::utils::test_support::{with_env_vars, TempDir};
     use std::fs;
-    use std::path::PathBuf;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!(
-                "models-sync-cmd-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-
-        fn write(&self, text: &str) -> PathBuf {
-            let path = self.0.join("models.json");
-            fs::write(&path, text).expect("write fixture");
-            path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn doc_text() -> &'static str {
         r#"{
@@ -339,7 +369,7 @@ mod tests {
     #[test]
     fn collect_targets_reports_missing_credentials_without_a_request() {
         let dir = TempDir::new("targets");
-        let path = dir.write(doc_text());
+        let path = dir.write_models(doc_text());
         let doc = ModelsDoc::load(&path).expect("load");
         let (targets, failures) = collect_targets(&doc);
         assert_eq!(targets.len(), 1);
@@ -353,32 +383,30 @@ mod tests {
 
     #[test]
     fn env_referencing_keys_are_expanded_and_missing_ones_skipped() {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        std::env::set_var("MODELS_SYNC_CMD_KEY", "sk-from-env");
-        let text = r#"{
+        with_env_vars(&[("MODELS_SYNC_CMD_KEY", "sk-from-env")], || {
+            let text = r#"{
           "providers": {
             "good": {"baseUrl": "https://example.invalid/v1", "apiKey": "$MODELS_SYNC_CMD_KEY"},
             "bad": {"baseUrl": "https://example.invalid/v1", "apiKey": "${MODELS_SYNC_CMD_ABSENT}"}
           }
         }"#;
-        let dir = TempDir::new("envkeys");
-        let path = dir.write(text);
-        let doc = ModelsDoc::load(&path).expect("load");
-        let (targets, failures) = collect_targets(&doc);
-        std::env::remove_var("MODELS_SYNC_CMD_KEY");
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].id, "good");
-        assert_eq!(targets[0].api_key, "sk-from-env");
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].provider, "bad");
+            let dir = TempDir::new("envkeys");
+            let path = dir.write_models(text);
+            let doc = ModelsDoc::load(&path).expect("load");
+            let (targets, failures) = collect_targets(&doc);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].id, "good");
+            assert_eq!(targets[0].api_key, "sk-from-env");
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].provider, "bad");
+        });
     }
 
     #[test]
     fn missing_base_url_is_a_failure_not_a_request() {
         let text = r#"{"providers": {"no-url": {"apiKey": "sk-x"}}}"#;
         let dir = TempDir::new("nourl");
-        let path = dir.write(text);
+        let path = dir.write_models(text);
         let doc = ModelsDoc::load(&path).expect("load");
         let (targets, failures) = collect_targets(&doc);
         assert!(targets.is_empty());
@@ -388,7 +416,7 @@ mod tests {
     #[test]
     fn apply_results_aligns_and_reports_stats() {
         let dir = TempDir::new("apply");
-        let path = dir.write(doc_text());
+        let path = dir.write_models(doc_text());
         let mut doc = ModelsDoc::load(&path).expect("load");
         let targets = vec![target("zai")];
         let (outcomes, any_success) = apply_results(
@@ -421,7 +449,7 @@ mod tests {
     #[test]
     fn empty_remote_lists_are_rejected_so_nothing_is_deleted() {
         let dir = TempDir::new("empty");
-        let path = dir.write(doc_text());
+        let path = dir.write_models(doc_text());
         let mut doc = ModelsDoc::load(&path).expect("load");
         let targets = vec![target("zai")];
         let (outcomes, any_success) = apply_results(&mut doc, &targets, vec![Ok(Vec::new())]);
@@ -439,7 +467,7 @@ mod tests {
     #[test]
     fn failed_providers_keep_their_local_models() {
         let dir = TempDir::new("failed");
-        let path = dir.write(doc_text());
+        let path = dir.write_models(doc_text());
         let mut doc = ModelsDoc::load(&path).expect("load");
         let targets = vec![target("zai")];
         let (outcomes, any_success) =
@@ -457,7 +485,7 @@ mod tests {
     #[test]
     fn run_sync_writes_the_file_and_calls_reload_on_success() {
         let dir = TempDir::new("runsync-ok");
-        let path = dir.write(doc_text());
+        let path = dir.write_models(doc_text());
         // 先把 broken 补上 key，确保只剩真实网络失败；这里改用注入方式验证主流程：
         // 直接走 apply 路径不可行，因此断言「无网络时全部失败 → 不写文件」。
         let before = fs::read_to_string(&path).expect("read");
@@ -478,7 +506,7 @@ mod tests {
     #[test]
     fn run_sync_with_missing_file_reports_a_read_error() {
         let dir = TempDir::new("runsync-missing");
-        let path = dir.0.join("absent.json");
+        let path = dir.path().join("absent.json");
         let report = run_sync(&path, || None);
         assert!(report.write_error.is_some());
         assert!(report.outcomes.is_empty());
@@ -489,7 +517,7 @@ mod tests {
         let text =
             r#"{"providers":{"a":{"models":[{"id":"1"},{"id":"2"}]},"b":{"models":[{"id":"3"}]}}}"#;
         let dir = TempDir::new("count");
-        let path = dir.write(text);
+        let path = dir.write_models(text);
         let doc = ModelsDoc::load(&path).expect("load");
         assert_eq!(count_models(&doc), 3);
     }
@@ -497,7 +525,7 @@ mod tests {
     #[test]
     fn sync_report_markdown_lists_every_provider() {
         let dir = TempDir::new("markdown");
-        let path = dir.write(doc_text());
+        let path = dir.write_models(doc_text());
         let doc = ModelsDoc::load(&path).expect("load");
         let (targets, mut outcomes) = collect_targets(&doc);
         let mut doc = doc;

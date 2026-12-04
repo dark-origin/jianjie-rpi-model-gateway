@@ -15,9 +15,13 @@ pub mod config;
 pub mod merge;
 pub mod parse;
 pub mod probe;
+pub mod proxy_config;
+pub mod proxy_provider;
 pub mod report;
 pub mod secret;
 pub mod store;
+pub mod sync_config;
+pub mod utils;
 
 use rpi_plugin_sdk::{CommandHandlerFn, PluginApi, RuntimeActionId, StbStringRef};
 
@@ -46,12 +50,49 @@ rpi_plugin_sdk::export_plugin!(|api| {
     };
     // 先记下宿主入口，命令回调才有办法调 ReloadModels。
     remember_host_api(api);
-    register_command(
+    let rc = register_command(
         StbStringRef::from_str(COMMAND_NAME),
         StbStringRef::from_str(COMMAND_DESCRIPTION),
         models_sync_command as CommandHandlerFn,
-    )
+    );
+    if rc != 0 {
+        return rc;
+    }
+    // 代理接管：仅当 settings.json 的 rpiModelsGateway.proxy 有有效配置时才注册 provider。
+    // 注册失败不阻断插件加载（否则写错一个代理地址就会让 /models_sync 也不能用）。
+    report_proxy_registration();
+    0
 });
+
+/// 执行代理 provider 注册并把摘要写到 stderr。
+///
+/// 宿主不会把插件注册期的 stderr 吞掉（它们是本进程输出），用户可以直接在终端
+/// 看到「已接管哪些 provider」与配置错误，不用再去翻会话。
+fn report_proxy_registration() {
+    let api_snapshot = match HOST_API.lock() {
+        Ok(slot) => *slot,
+        Err(poison) => *poison.into_inner(),
+    };
+    let Some(api) = api_snapshot else {
+        return;
+    };
+    let (taken_over, notes) = proxy_provider::register_all(&api);
+    for note in &notes {
+        eprintln!("rpiModelsGateway: {note}");
+    }
+    if taken_over.is_empty() {
+        return;
+    }
+    // 只输出 provider id，不输出代理地址，避免凭据进终端历史。
+    eprintln!(
+        "rpiModelsGateway: proxying {} provider(s): {}",
+        taken_over.len(),
+        taken_over.join(", ")
+    );
+    eprintln!(
+        "rpiModelsGateway: config is read at request time; run /reload after adding a provider"
+    );
+}
 
 rpi_plugin_sdk::string_handler! {
 fn models_sync_command(raw, out, _user_data) {

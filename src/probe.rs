@@ -4,11 +4,12 @@
 //! RPC provider 表单里用同一套候选与 header 规则判定连通性，扩展若用另一套
 //! 规则，就会出现「宿主说能连、`/models_sync` 说连不上」的矛盾。
 
+use crate::sync_config::SyncConfig;
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use std::time::Duration;
 
-/// 单请求超时。与宿主一致（15s）。
+/// 单请求超时的默认值。可由 `rpiModelsGateway.sync.timeoutMs` 覆盖。
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 响应体上限，防止异常网关返回巨大 JSON 打爆内存。
@@ -57,7 +58,24 @@ impl std::error::Error for ProbeError {}
 /// 顺序固定：先试 `{baseUrl}/models`；当 baseUrl 未自带版本段时再试
 /// `{baseUrl}/v1/models`。宿主用 404/405 决定是否继续下一个候选，本模块由
 /// [`fetch_models`] 实现同一策略。
-pub fn model_url_candidates(base_url: &str) -> Result<Vec<String>, ProbeError> {
+///
+/// 若配置了该 provider 的 `discoveryUrlOverrides`，则**只**用覆盖地址：
+/// 用户显式指定端点时不应再退回推导值（否则会拿到另一份清单）。
+pub fn model_url_candidates(
+    base_url: &str,
+    override_url: Option<&str>,
+) -> Result<Vec<String>, ProbeError> {
+    if let Some(override_url) = override_url {
+        let trimmed = override_url.trim();
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|error| ProbeError::InvalidBaseUrl(error.to_string()))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(ProbeError::InvalidBaseUrl(
+                "discovery override must be an absolute http(s) URL".to_string(),
+            ));
+        }
+        return Ok(vec![trimmed.to_string()]);
+    }
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(ProbeError::InvalidBaseUrl("empty".to_string()));
@@ -130,42 +148,85 @@ pub fn request_headers(
     Ok(headers)
 }
 
-/// 拉取一个 provider 的模型清单。
+/// 拉取一个 provider 的模型清单（使用默认同步配置）。
 ///
-/// 返回原始 JSON 文本，交给 [`crate::parse`] 做形状归一化：本模块只负责
-/// 「怎么问」，「怎么读」不混在一起，便于单测分别固定两端行为。
+/// 保留这个签名是为了向后兼容单测与旧调用方；行为等价于
+/// [`fetch_models_with`] 传入 [`SyncConfig::default`]。
 pub fn fetch_models(
     api: Option<&str>,
     base_url: &str,
     api_key: &str,
     provider_headers: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<String, ProbeError> {
-    let candidates = model_url_candidates(base_url)?;
+    fetch_models_with(
+        api,
+        base_url,
+        api_key,
+        provider_headers,
+        None,
+        &SyncConfig::default(),
+    )
+}
+
+/// 拉取一个 provider 的模型清单（带同步配置）。
+///
+/// `override_url` 来自 `sync.discoveryUrlOverrides`；`config` 提供超时、UA 与重试
+/// 策略。重试只针对**可恢复**失败（网络错误 / 超时 / 5xx）；401/403/404 这类
+/// 确定性失败立即返回，因为重试只会白白拖长命令的执行时间。
+pub fn fetch_models_with(
+    api: Option<&str>,
+    base_url: &str,
+    api_key: &str,
+    provider_headers: Option<&serde_json::Map<String, serde_json::Value>>,
+    override_url: Option<&str>,
+    config: &SyncConfig,
+) -> Result<String, ProbeError> {
+    let candidates = model_url_candidates(base_url, override_url)?;
     let headers = request_headers(api, api_key, provider_headers)?;
+    let user_agent = HeaderValue::from_str(&config.user_agent)
+        .map_err(|_| ProbeError::InvalidHeader("illegal byte in sync.userAgent".to_string()))?;
     let client = Client::builder()
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(config.timeout())
+        .user_agent(user_agent)
         .build()
         .map_err(|error| ProbeError::Transport(error.to_string()))?;
 
     let mut last_status = None;
     for endpoint in candidates {
-        let response = client
-            .get(&endpoint)
-            .headers(headers.clone())
-            .send()
-            .map_err(|error| ProbeError::Transport(error.to_string()))?;
-        let status = response.status();
-        last_status = Some(status.as_u16());
-        // 宿主同策略：端点不存在时换下一个候选，而不是直接判定失败。
-        if status == reqwest::StatusCode::NOT_FOUND
-            || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
-        {
-            continue;
+        // 重建候选时也要重新计数（每个候选有自己的重试预算）。
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            let attempt_result = client.get(&endpoint).headers(headers.clone()).send();
+            match attempt_result {
+                Ok(response) => {
+                    let status = response.status();
+                    last_status = Some(status.as_u16());
+                    // 宿主同策略：端点不存在时换下一个候选，而不是直接判定失败。
+                    if status == reqwest::StatusCode::NOT_FOUND
+                        || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    {
+                        break;
+                    }
+                    if status.is_success() {
+                        return read_bounded_body(response);
+                    }
+                    // 5xx 可恢复；其余立即失败。
+                    if status.is_server_error() && attempt < config.retries {
+                        std::thread::sleep(config.retry_delay());
+                        continue;
+                    }
+                    return Err(ProbeError::HttpStatus(status.as_u16()));
+                }
+                Err(error) => {
+                    if attempt < config.retries {
+                        std::thread::sleep(config.retry_delay());
+                        continue;
+                    }
+                    return Err(ProbeError::Transport(error.to_string()));
+                }
+            }
         }
-        if !status.is_success() {
-            return Err(ProbeError::HttpStatus(status.as_u16()));
-        }
-        return read_bounded_body(response);
     }
     Err(ProbeError::EndpointNotFound(match last_status {
         Some(status) => format!("last status HTTP {status}"),
@@ -197,7 +258,7 @@ mod tests {
 
     #[test]
     fn candidates_prefer_models_then_v1_models() {
-        let candidates = model_url_candidates("https://api.example.com").expect("valid");
+        let candidates = model_url_candidates("https://api.example.com", None).expect("valid");
         assert_eq!(
             candidates,
             vec![
@@ -209,7 +270,7 @@ mod tests {
 
     #[test]
     fn versioned_base_url_does_not_get_a_second_candidate() {
-        let candidates = model_url_candidates("https://api.example.com/v1/").expect("valid");
+        let candidates = model_url_candidates("https://api.example.com/v1/", None).expect("valid");
         assert_eq!(
             candidates,
             vec!["https://api.example.com/v1/models".to_string()]
@@ -219,11 +280,11 @@ mod tests {
     #[test]
     fn non_http_base_url_is_rejected() {
         assert!(matches!(
-            model_url_candidates("ftp://api.example.com"),
+            model_url_candidates("ftp://api.example.com", None),
             Err(ProbeError::InvalidBaseUrl(_))
         ));
         assert!(matches!(
-            model_url_candidates("   "),
+            model_url_candidates("   ", None),
             Err(ProbeError::InvalidBaseUrl(_))
         ));
     }
