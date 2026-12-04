@@ -80,24 +80,28 @@ jobs:
           esac
           package="jianjie-rpi-models-sync"
           archive="${package}-${version}-${TARGET}"
+          mkdir -p dist
           cd target/release
+          # 按平台选库文件后缀：Windows .dll、macOS .dylib、Linux .so。
+          case "$RUNNER_OS" in
+            Windows) lib="jianjie_rpi_models_sync.dll" ;;
+            macOS)   lib="jianjie_rpi_models_sync.dylib" ;;
+            *)       lib="jianjie_rpi_models_sync.so" ;;
+          esac
+          test -f "$lib"
           case "$FORMAT" in
-            zip)
-              zip -q "../../dist/${archive}.zip" "jianjie_rpi_models_sync.dll"
-              ;;
-            tar.gz)
-              tar -czf "../../dist/${archive}.tar.gz" "jianjie_rpi_models_sync.so"
-              ;;
+            zip)    zip -q "../../dist/${archive}.zip" "$lib" ;;
+            tar.gz) tar -czf "../../dist/${archive}.tar.gz" "$lib" ;;
           esac
       - name: Record library hash
         shell: bash
         run: |
           cd target/release
-          if [ -f jianjie_rpi_models_sync.dll ]; then
-            sha256sum jianjie_rpi_models_sync.dll
-          else
-            sha256sum jianjie_rpi_models_sync.so
-          fi
+          case "$RUNNER_OS" in
+            Windows) sha256sum jianjie_rpi_models_sync.dll ;;
+            macOS)   sha256sum jianjie_rpi_models_sync.dylib ;;
+            *)       sha256sum jianjie_rpi_models_sync.so ;;
+          esac
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4
         with:
@@ -171,20 +175,20 @@ jobs:
               *.zip)
                 format="zip"
                 lib="jianjie_rpi_models_sync.dll"
-                lib_tmp="$(mktemp -d)"
-                unzip -q -o "$archive" "$lib" -d "$lib_tmp"
-                lib_sha="$(sha256sum "$lib_tmp/$lib" | cut -d" " -f1)"
-                rm -rf "$lib_tmp"
                 ;;
               *.tar.gz)
                 format="tar.gz"
-                lib="jianjie_rpi_models_sync.so"
-                lib_tmp="$(mktemp -d)"
-                tar -xzf "$archive" -C "$lib_tmp" "$lib"
-                lib_sha="$(sha256sum "$lib_tmp/$lib" | cut -d" " -f1)"
-                rm -rf "$lib_tmp"
+                # 归档内库名由构建平台决定；从归档清单读取实际文件名。
+                lib="$(tar -tzf "$archive" | head -1)"
                 ;;
             esac
+            lib_tmp="$(mktemp -d)"
+            case "$format" in
+              zip)    unzip -q -o "$archive" "$lib" -d "$lib_tmp" ;;
+              tar.gz) tar -xzf "$archive" -C "$lib_tmp" "$lib" ;;
+            esac
+            lib_sha="$(sha256sum "$lib_tmp/$lib" | cut -d" " -f1)"
+            rm -rf "$lib_tmp"
             comma=","; if [ "$first" = "1" ]; then first=0; comma=""; fi
             printf '%s    "%s": {\n' "$comma" "$target" >> "$manifest"
             printf '      "url": "https://github.com/%s/releases/download/%s/%s",\n' \
