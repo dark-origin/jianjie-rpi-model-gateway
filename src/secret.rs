@@ -85,9 +85,7 @@ fn lookup(name: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+    crate::utils::env_util::non_empty_var(name)
 }
 
 /// 把密钥掩码成可写进报告的短串。
@@ -110,26 +108,11 @@ pub fn mask(secret: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_support::with_env_vars;
 
     /// 环境变量在测试进程内共享，涉及设置变量的用例统一串行。
     fn with_vars<T>(vars: &[(&str, &str)], body: impl FnOnce() -> T) -> T {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-        let previous: Vec<(String, Option<std::ffi::OsString>)> = vars
-            .iter()
-            .map(|(name, _)| ((*name).to_string(), std::env::var_os(name)))
-            .collect();
-        for (name, value) in vars {
-            std::env::set_var(name, value);
-        }
-        let result = body();
-        for (name, value) in previous {
-            match value {
-                Some(value) => std::env::set_var(&name, value),
-                None => std::env::remove_var(&name),
-            }
-        }
-        result
+        with_env_vars(vars, body)
     }
 
     #[test]

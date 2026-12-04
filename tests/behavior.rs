@@ -7,39 +7,10 @@ use jianjie_rpi_models_sync::command::{apply_results, collect_targets, ProviderT
 use jianjie_rpi_models_sync::merge::MergeStats;
 use jianjie_rpi_models_sync::report::SyncReport;
 use jianjie_rpi_models_sync::store::ModelsDoc;
+use jianjie_rpi_models_sync::utils::test_support::TempDir;
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
-
-/// 测试用临时目录，退出时递归删除。
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
-            "models-sync-behavior-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn write_models(&self, text: &str) -> PathBuf {
-        let path = self.0.join("models.json");
-        fs::write(&path, text).expect("write models.json");
-        path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use std::path::Path;
 
 /// 读取并解析写回后的文件。
 fn read_json(path: &Path) -> Value {

@@ -69,6 +69,7 @@ pub fn models_path() -> Result<PathBuf, ConfigError> {
 /// 不用 `dirs` 之类的新依赖：宿主在 Windows 上认 `USERPROFILE`，在
 /// Unix 上认 `HOME`，这里保持一致并额外宽容 `HOMEDRIVE`+`HOMEPATH`。
 fn home_dir() -> Option<PathBuf> {
+    use crate::utils::env_util::non_empty_var;
     if let Some(value) = non_empty_var("HOME") {
         return Some(PathBuf::from(value));
     }
@@ -78,13 +79,6 @@ fn home_dir() -> Option<PathBuf> {
     let drive = non_empty_var("HOMEDRIVE")?;
     let path = non_empty_var("HOMEPATH")?;
     Some(PathBuf::from(format!("{drive}{path}")))
-}
-
-/// 读取环境变量并过滤空值（空串等同于未设置）。
-fn non_empty_var(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
 }
 
 #[cfg(test)]

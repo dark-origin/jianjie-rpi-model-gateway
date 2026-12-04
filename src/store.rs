@@ -177,47 +177,18 @@ fn temp_path(target: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "models.json".to_string());
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    target.with_file_name(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()))
+    target.with_file_name(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        crate::utils::time_util::unix_nanos()
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_support::TempDir;
     use serde_json::json;
-
-    /// 测试用临时目录；`Drop` 时递归删除。
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!(
-                "models-sync-test-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-
-        fn write(&self, name: &str, text: &str) -> PathBuf {
-            let path = self.0.join(name);
-            fs::write(&path, text).expect("write fixture");
-            path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn sample() -> &'static str {
         r#"{
@@ -260,7 +231,7 @@ mod tests {
             Err(StoreError::InvalidJson { .. })
         ));
         assert!(matches!(
-            ModelsDoc::load(&dir.0.join("absent.json")),
+            ModelsDoc::load(&dir.path().join("absent.json")),
             Err(StoreError::Read { .. })
         ));
     }
@@ -322,7 +293,7 @@ mod tests {
         doc.set_provider_models("zai", json!([]));
         doc.save().expect("save");
 
-        let leftovers: Vec<String> = fs::read_dir(&dir.0)
+        let leftovers: Vec<String> = fs::read_dir(dir.path())
             .expect("read dir")
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -337,7 +308,7 @@ mod tests {
         let path = dir.write("models.json", sample());
         let doc = ModelsDoc::load(&path).expect("load");
         // 让目标路径变成目录，rename 必然失败。
-        let blocked = dir.0.join("blocked");
+        let blocked = dir.path().join("blocked");
         fs::create_dir_all(blocked.join("models.json.tmp-dir")).expect("nested dir");
         fs::create_dir_all(&blocked).expect("dir");
         let target = blocked.join("models.json");
