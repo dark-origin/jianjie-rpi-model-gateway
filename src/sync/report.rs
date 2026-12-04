@@ -1,9 +1,9 @@
 //! `/models_sync` 的 markdown 报告生成。
 //!
 //! 报告只包含 provider id、状态、计数与路径，**绝不包含 `apiKey`**。正常路径
-//! 上密钥不会进入本模块；`crate::secret::mask` 只作为兜底断言存在。
+//! 上密钥不会进入本模块；`crate::shared::secret::mask` 只作为兜底断言存在。
 
-use crate::merge::MergeStats;
+use crate::sync::merge::MergeStats;
 use std::path::Path;
 
 /// 单个 provider 的处理结果。

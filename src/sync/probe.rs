@@ -4,13 +4,9 @@
 //! RPC provider 表单里用同一套候选与 header 规则判定连通性，扩展若用另一套
 //! 规则，就会出现「宿主说能连、`/models_sync` 说连不上」的矛盾。
 
-use crate::sync_config::SyncConfig;
+use crate::sync::settings::SyncConfig;
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
-use std::time::Duration;
-
-/// 单请求超时的默认值。可由 `rpiModelsGateway.sync.timeoutMs` 覆盖。
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 响应体上限，防止异常网关返回巨大 JSON 打爆内存。
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -146,26 +142,6 @@ pub fn request_headers(
         }
     }
     Ok(headers)
-}
-
-/// 拉取一个 provider 的模型清单（使用默认同步配置）。
-///
-/// 保留这个签名是为了向后兼容单测与旧调用方；行为等价于
-/// [`fetch_models_with`] 传入 [`SyncConfig::default`]。
-pub fn fetch_models(
-    api: Option<&str>,
-    base_url: &str,
-    api_key: &str,
-    provider_headers: Option<&serde_json::Map<String, serde_json::Value>>,
-) -> Result<String, ProbeError> {
-    fetch_models_with(
-        api,
-        base_url,
-        api_key,
-        provider_headers,
-        None,
-        &SyncConfig::default(),
-    )
 }
 
 /// 拉取一个 provider 的模型清单（带同步配置）。

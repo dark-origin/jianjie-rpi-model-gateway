@@ -7,14 +7,14 @@
 //! 编排逻辑与 FFI 分离：`collect_targets` / `apply_results` 是纯函数，单测可以
 //! 注入固定的远端结果，不需要网络，也不需要宿主。
 
-use crate::config;
-use crate::merge::align_models_with;
-use crate::parse::{self, ModelMeta};
-use crate::probe;
-use crate::report::{ProviderOutcome, SyncReport};
-use crate::secret;
-use crate::store::ModelsDoc;
-use crate::sync_config::SyncConfig;
+use crate::shared::agent_dir;
+use crate::sync::merge::align_models_with;
+use crate::sync::parse::{self, ModelMeta};
+use crate::sync::probe;
+use crate::sync::report::{ProviderOutcome, SyncReport};
+
+use crate::shared::models_doc::ModelsDoc;
+use crate::sync::settings::SyncConfig;
 use serde_json::{Map, Value};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -56,18 +56,10 @@ pub struct ProviderTarget {
 
 /// 收集待探测的 provider。
 ///
-/// 返回 `(可探测列表, 直接判定失败的 outcome)`：
-/// - `sync.excludeProviders` 中的 provider 直接跳过（不报告，因为它们不是失败）；
-/// - 缺 `baseUrl` 或缺可用 `apiKey` 的 provider 进失败列表，本地模型保持原样。
-pub fn collect_targets(doc: &ModelsDoc) -> (Vec<ProviderTarget>, Vec<ProviderOutcome>) {
-    let (targets, failures, _excluded) = collect_targets_with(doc, &SyncConfig::default());
-    (targets, failures)
-}
-
-/// 带配置的 [`collect_targets`]。
-///
 /// 返回 `(可探测列表, 失败列表, 被排除列表)`，第三个值用于在报告里说明
-/// 「哪些 provider 按配置未参与同步」。
+/// 「哪些 provider 按配置未参与同步」：
+/// - `sync.excludeProviders` 中的 provider 直接跳过（不算失败）；
+/// - 缺 `baseUrl` 或缺可用 `apiKey` 的 provider 进失败列表，本地模型保持原样。
 pub fn collect_targets_with(
     doc: &ModelsDoc,
     config: &SyncConfig,
@@ -91,7 +83,7 @@ pub fn collect_targets_with(
             continue;
         };
         let raw_key = crate::utils::json_util::str_field(provider, "apiKey");
-        let Some(api_key) = raw_key.and_then(secret::expand_env) else {
+        let Some(api_key) = raw_key.and_then(crate::shared::secret::expand_env) else {
             failures.push(ProviderOutcome {
                 provider: id,
                 result: Err("no credential".to_string()),
@@ -112,20 +104,11 @@ pub fn collect_targets_with(
     (targets, failures, excluded)
 }
 
-/// 把远端结果应用到文档上。
+/// 把远端结果应用到文档上（完整选项版）：`prune` 与 `defaultContextWindow` 生效。
 ///
-/// 输入顺序必须与 [`collect_targets`] 返回的 `targets` 一致。返回
+/// 输入顺序必须与 [`collect_targets_with`] 返回的 `targets` 一致。返回
 /// `(outcomes, 是否有 provider 成功)`：只有成功过的 provider 才会被改写，
 /// 写入动作由调用方根据第二个返回值决定。
-pub fn apply_results(
-    doc: &mut ModelsDoc,
-    targets: &[ProviderTarget],
-    results: Vec<Result<Vec<ModelMeta>, String>>,
-) -> (Vec<ProviderOutcome>, bool) {
-    apply_results_with(doc, targets, results, &SyncConfig::default())
-}
-
-/// 带同步配置的 [`apply_results`]：`prune` 与 `defaultContextWindow` 生效。
 pub fn apply_results_with(
     doc: &mut ModelsDoc,
     targets: &[ProviderTarget],
@@ -238,7 +221,7 @@ fn fetch_all(
 /// 为了让单测能跳过宿主依赖。
 pub fn run_sync(path: &std::path::Path, reload: impl FnOnce() -> Option<String>) -> SyncReport {
     let mut report = SyncReport {
-        path: crate::report::display_path(path),
+        path: crate::sync::report::display_path(path),
         outcomes: Vec::new(),
         total_models: None,
         write_error: None,
@@ -254,7 +237,7 @@ pub fn run_sync(path: &std::path::Path, reload: impl FnOnce() -> Option<String>)
     };
 
     // 从 settings.json 读同步配置；读失败时回退默认值，同步仍可执行。
-    let (sync, config_errors) = crate::proxy_config::settings_path()
+    let (sync, config_errors) = crate::shared::gateway_settings::settings_path()
         .ok()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -264,7 +247,7 @@ pub fn run_sync(path: &std::path::Path, reload: impl FnOnce() -> Option<String>)
         eprintln!("[models_sync] config warning: {error}");
     }
 
-    let (targets, mut outcomes) = collect_targets(&doc);
+    let (targets, mut outcomes, _excluded) = collect_targets_with(&doc, &sync);
     if !targets.is_empty() {
         let results = fetch_all(&targets, &sync);
         let (merged_outcomes, _) = apply_results_with(&mut doc, &targets, results, &sync);
@@ -307,10 +290,10 @@ fn count_models(doc: &ModelsDoc) -> usize {
 
 /// 解析默认路径并执行同步。供 FFI 回调使用。
 pub fn run_default(reload: impl FnOnce() -> Option<String>) -> SyncReport {
-    match config::models_path() {
+    match agent_dir::models_path() {
         Ok(path) => run_sync(&path, reload),
         Err(error) => SyncReport {
-            path: crate::report::display_path(std::path::Path::new("models.json")),
+            path: crate::sync::report::display_path(std::path::Path::new("models.json")),
             outcomes: Vec::new(),
             total_models: None,
             write_error: Some(error.to_string()),
@@ -322,9 +305,26 @@ pub fn run_default(reload: impl FnOnce() -> Option<String>) -> SyncReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::merge::MergeStats;
+    use crate::sync::merge::MergeStats;
+    use crate::sync::settings::SyncConfig as _SyncConfig;
     use crate::utils::test_support::{with_env_vars, TempDir};
     use std::fs;
+
+    /// 测试内薄包装：绝大多数用例关心的是「默认配置下的行为」。
+    fn collect_targets(doc: &ModelsDoc) -> (Vec<ProviderTarget>, Vec<ProviderOutcome>) {
+        let (targets, failures, _excluded) = collect_targets_with(doc, &_SyncConfig::default());
+        (targets, failures)
+    }
+
+    /// 测试内薄包装：同上。
+    #[allow(clippy::let_unit_value)]
+    fn apply_results(
+        doc: &mut ModelsDoc,
+        targets: &[ProviderTarget],
+        results: Vec<Result<Vec<ModelMeta>, String>>,
+    ) -> (Vec<ProviderOutcome>, bool) {
+        apply_results_with(doc, targets, results, &_SyncConfig::default())
+    }
 
     fn doc_text() -> &'static str {
         r#"{
@@ -532,7 +532,7 @@ mod tests {
         let (merged, _) = apply_results(&mut doc, &targets, vec![Ok(vec![model("only")])]);
         outcomes.extend(merged);
         let report = SyncReport {
-            path: crate::report::display_path(&path),
+            path: crate::sync::report::display_path(&path),
             outcomes,
             total_models: Some(1),
             write_error: None,

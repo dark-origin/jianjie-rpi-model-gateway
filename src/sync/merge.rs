@@ -9,7 +9,7 @@
 //!
 //! 这里只做「值层面」的合并，不碰 provider 级字段；写入由 [`crate::store`] 负责。
 
-use crate::parse::{ModelCostMeta, ModelMeta};
+use crate::sync::parse::{ModelCostMeta, ModelMeta};
 use serde_json::{Map, Value};
 
 /// 单个 provider 的合并统计。
@@ -25,7 +25,7 @@ pub struct MergeStats {
     pub total: usize,
 }
 
-/// 把远端模型清单写回一个 provider 的 `models` 数组。
+/// 把远端模型清单写回一个 provider 的 `models` 数组（完整选项版）。
 ///
 /// `local_models` 是 `models.json` 中该 provider 的 `models` 值（缺失或非数组
 /// 时按空数组处理）。返回值中的数组顺序与远端一致，方便人工比对。
@@ -33,11 +33,6 @@ pub struct MergeStats {
 /// `prune = false` 时不删除远端不再返回的本地模型（对齐
 /// `rpiModelsGateway.sync.prune`）；`default_context_window` 用于在远端与
 /// 本地都没有 `contextWindow` 时兜底（`0` 表示不兜底）。
-pub fn align_models(local_models: Option<&Value>, remote: &[ModelMeta]) -> (Value, MergeStats) {
-    align_models_with(local_models, remote, true, 0)
-}
-
-/// 带同步选项的 [`align_models`]。
 pub fn align_models_with(
     local_models: Option<&Value>,
     remote: &[ModelMeta],
@@ -232,8 +227,14 @@ fn number_value(value: f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse::parse_models;
+    use crate::sync::parse::parse_models;
     use serde_json::json;
+
+    /// 测试内薄包装：绝大多数合并用例关心的是「默认 prune 行为」，
+    /// 显式传 `align_models_with(.., true, 0)` 只会淹没断言主体。
+    fn align_models(local_models: Option<&Value>, remote: &[ModelMeta]) -> (Value, MergeStats) {
+        align_models_with(local_models, remote, true, 0)
+    }
 
     fn remote(model: &str) -> ModelMeta {
         ModelMeta {

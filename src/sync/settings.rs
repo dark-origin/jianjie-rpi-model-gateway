@@ -29,12 +29,10 @@
 //! }
 //! ```
 
+use crate::shared::gateway_settings::{SETTINGS_KEY, SYNC_SUBKEY};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
-
-/// `sync` 子域键名（与 [`crate::proxy_config::SETTINGS_KEY`] 组合使用）。
-pub const SYNC_SUBKEY: &str = "sync";
 
 /// 单请求超时的默认值（毫秒）。
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -97,7 +95,7 @@ impl SyncConfig {
         let mut config = Self::default();
         let mut errors = Vec::new();
         let Some(section) = root
-            .get(crate::proxy_config::SETTINGS_KEY)
+            .get(SETTINGS_KEY)
             .and_then(|gateway| gateway.get(SYNC_SUBKEY))
         else {
             return (config, errors);
@@ -235,7 +233,7 @@ impl SyncConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy_config::SETTINGS_KEY;
+    use crate::shared::gateway_settings::SETTINGS_KEY;
     use serde_json::json;
 
     fn parse(sync: Value) -> (SyncConfig, Vec<String>) {

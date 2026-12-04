@@ -307,7 +307,7 @@ mod tests {
     use super::*;
 
     fn zai_models() -> Vec<ModelMeta> {
-        parse_models(include_str!("../tests/fixtures/zai.json")).expect("fixture parses")
+        parse_models(include_str!("../../tests/fixtures/zai.json")).expect("fixture parses")
     }
 
     /// 价格是浮点比较，留 1e-9 容差。
@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn opencode_go_reads_limit_modalities_and_text_cost() {
-        let models = parse_models(include_str!("../tests/fixtures/opencode-go.json"))
+        let models = parse_models(include_str!("../../tests/fixtures/opencode-go.json"))
             .expect("fixture parses");
         let model = models
             .iter()
@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn magpie_per_token_pricing_is_scaled_to_per_million() {
         let models =
-            parse_models(include_str!("../tests/fixtures/magpie.json")).expect("fixture parses");
+            parse_models(include_str!("../../tests/fixtures/magpie.json")).expect("fixture parses");
         let model = models
             .iter()
             .find(|model| model.id == "auto/glm-5.4")
@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn opendesign_reads_architecture_and_metadata() {
-        let models = parse_models(include_str!("../tests/fixtures/opendesign.json"))
+        let models = parse_models(include_str!("../../tests/fixtures/opendesign.json"))
             .expect("fixture parses");
         let model = models
             .iter()
