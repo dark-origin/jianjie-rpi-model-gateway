@@ -90,7 +90,7 @@ jobs:
           esac
           test -f "$lib"
           case "$FORMAT" in
-            zip)    zip -q "../../dist/${archive}.zip" "$lib" ;;
+            zip)    powershell.exe -NoProfile -Command "Compress-Archive -Path '$lib' -DestinationPath '..\\..\\dist\\${archive}.zip' -Force" ;;
             tar.gz) tar -czf "../../dist/${archive}.tar.gz" "$lib" ;;
           esac
       - name: Record library hash
@@ -184,9 +184,11 @@ jobs:
             esac
             lib_tmp="$(mktemp -d)"
             case "$format" in
-              zip)    unzip -q -o "$archive" "$lib" -d "$lib_tmp" ;;
-              tar.gz) tar -xzf "$archive" -C "$lib_tmp" "$lib" ;;
+              zip)    unzip -q -o "$archive" -d "$lib_tmp" && lib="$(basename "$(unzip -Z1 "$archive" | head -1)")" ;;
+              tar.gz) tar -xzf "$archive" -C "$lib_tmp" ;;
             esac
+            # 解包后从目录里取实际库名（zip 分支在上面已更新 lib）。
+            lib="$(basename "$(ls "$lib_tmp" | head -1)")"
             lib_sha="$(sha256sum "$lib_tmp/$lib" | cut -d" " -f1)"
             rm -rf "$lib_tmp"
             comma=","; if [ "$first" = "1" ]; then first=0; comma=""; fi
